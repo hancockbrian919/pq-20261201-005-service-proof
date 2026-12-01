@@ -1,5 +1,5 @@
 """保存可撤回的单条评价权重及其不可变变化序列。"""
-from . import rules
+from . import assess, rules
 from .contract import require, score
 
 
@@ -28,6 +28,14 @@ def apply(desk, review, at, weight, reason, policy=None):
 
 def normal(desk, row, evidence, rule, at):
     verified = evidence["purchase"] == "verified"
+    if verified and row["delivery"] is not None:
+        # 计分层面兜底：同一订单分项在任一时点至多一条已核贡献，未核意见不得挤占或重复已核资格。
+        holder = desk.scalar("""
+            SELECT r.id FROM reviews r JOIN effects e ON e.review=r.id
+            WHERE r.delivery=? AND r.service=? AND r.id<>? AND e.reason='purchase-verified'
+            LIMIT 1
+        """, row["delivery"], row["service"], row["id"])
+        require(holder is None, "duplicate", "该订单服务分项已有另一条核验通过的计分贡献")
     weight = rule["proof_weight"] if verified else rule["unverified_weight"]
     return apply(desk, row, at, weight, "purchase-verified" if verified else "purchase-unverified", rule["revision"])
 

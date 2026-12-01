@@ -114,6 +114,80 @@ def exercise(root):
                 "after_appeal": final["counted_reviews"], "publication": last["digest"], "audited": end["seq"]}
 
 
+def split_order_exercise(root):
+    """一笔订单含讲解与手作两个独立分项，交错办理分次履约、普通意见、更正、独立复核与发布。"""
+    time = 30000
+    bootstrap(root, time)
+    order = "order-combo"
+    with Desk(root) as desk:
+        def run(actor, command, data=None, at=None):
+            return operate(desk, actor, command, data or {}, time if at is None else at)
+
+        # 登记同一订单的两个履约分项：讲解已完成，手作仅预约、尚未完成。
+        run("order-feed", "register-delivery", {
+            "id": order, "shop": "tea", "customer": "visitor-7",
+            "service": "guide", "completed": time - 100})
+        run("order-feed", "register-delivery", {
+            "id": order, "shop": "tea", "customer": "visitor-7",
+            "service": "craft", "completed": time + 86400})
+        # 讲解取得已核贡献；手作只形成未核普通意见。
+        guide = run("review-feed", "receive-review", {
+            "id": "review-guide", "shop": "tea", "customer": "visitor-7", "service": "guide",
+            "stars": 5, "comment": "讲解清楚", "observed": time, "delivery": order})
+        opinion = run("review-feed", "receive-review", {
+            "id": "review-craft-opinion", "shop": "tea", "customer": "visitor-7", "service": "craft",
+            "stars": 3, "comment": "期待之后的手作", "observed": time, "delivery": order})
+        require((guide["weight"], opinion["weight"]) == (4, 1), "demo", "分次履约的计分身份不符")
+        initial = run("auditor", "score", {"shop": "tea"})
+        first = run("auditor", "publish-score", {
+            "id": "split-initial", "shop": "tea", "cursor": initial["cursor"], "previous": None})
+
+        # 手作实际完成，独立经办确认履约时刻；完成后的评价取得该分项唯一已核资格，
+        # 完成前的普通意见仍保留为未核，不会凭空转为已核身份。
+        time += 90000
+        run("order-feed", "correct-delivery", {
+            "id": "craft-completed", "delivery": order, "service": "craft",
+            "state": "confirmed", "completed": time - 10, "reason": "手作实际完成签到"})
+        craft = run("review-feed", "receive-review", {
+            "id": "review-craft", "shop": "tea", "customer": "visitor-7", "service": "craft",
+            "stars": 4, "comment": "手作体验很好", "observed": time, "delivery": order})
+        require(craft["weight"] == 4, "demo", "完成后的手作评价未取得已核资格")
+        require(run("auditor", "show-review", {"review": "review-craft-opinion"})["weight"] == 1,
+                "demo", "完成前普通意见被错误改写")
+
+        # 只更正讲解分项（撤销），手作贡献不受影响。
+        time += 20
+        run("order-feed", "correct-delivery", {
+            "id": "guide-revoked", "delivery": order, "service": "guide",
+            "state": "revoked", "reason": "讲解未实际到场"})
+        guide_now = run("auditor", "show-review", {"review": "review-guide"})
+        craft_now = run("auditor", "show-review", {"review": "review-craft"})
+        require(guide_now["weight"] == 1 and craft_now["weight"] == 4,
+                "demo", "分项更正波及了同订单的其他分项")
+
+        # 讲解事实恢复后，该分项的已核贡献立即恢复。
+        time += 10
+        run("order-feed", "correct-delivery", {
+            "id": "guide-restored", "delivery": order, "service": "guide",
+            "state": "confirmed", "reason": "补录到场签到"})
+        require(run("auditor", "show-review", {"review": "review-guide"})["weight"] == 4,
+                "demo", "事实恢复后已核贡献未恢复")
+        final = run("auditor", "score", {"shop": "tea"})
+        last = run("auditor", "publish-score", {
+            "id": "split-final", "shop": "tea", "cursor": final["cursor"],
+            "previous": first["digest"]})
+        # 旧发布件仍以当时事实独立验真，后续更正不改变历史评分。
+        historical = run("seller", "export-score", {"id": first["id"]})
+        proof = publication.verify({"envelope": historical, "expected": first["digest"], "shop": "tea"})
+        require(proof["score"]["counted_reviews"] == 2, "demo", "历史发布件被后续办理改写")
+        require(run("auditor", "verify-shop", {"shop": "tea"})["valid"], "demo", "分次履约账实不一致")
+        return {
+            "order": order, "initial_reviews": initial["counted_reviews"],
+            "final_reviews": final["counted_reviews"], "final_weight": final["weight"],
+            "first_release": first["digest"], "final_release": last["digest"],
+        }
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="review-integrity-") as folder:
         print(encode(exercise(Path(folder) / "desk")))

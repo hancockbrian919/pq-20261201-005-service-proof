@@ -22,17 +22,21 @@ def _assessment(desk, row):
 def _delivery(desk, review):
     if review["delivery"] is None:
         return []
-    row = desk.find("SELECT * FROM deliveries WHERE id=?", (review["delivery"],), "凭据")
+    row = desk.find("SELECT * FROM deliveries WHERE id=? AND service=?",
+                    (review["delivery"], review["service"]), "凭据")
     changes = desk.rows("""
-        SELECT * FROM delivery_corrections WHERE delivery=? ORDER BY recorded,rowid
-    """, row["id"])
+        SELECT * FROM delivery_corrections WHERE delivery=? AND service=? ORDER BY recorded,rowid
+    """, row["id"], row["service"])
     state = "confirmed"
     time = row["recorded"]
     alerts = []
     for item in changes:
         payload = json.loads(item["body"])
+        # v1 迁移来的更正档案没有 service 字段；v2 起才要求档案与所属分项一致。
+        service_consistent = ("service" not in payload) or payload["service"] == row["service"]
         if (item["state"] == state or item["recorded"] < time
-                or item["state"] != payload["state"] or payload["delivery"] != row["id"]):
+                or item["state"] != payload["state"] or payload["delivery"] != row["id"]
+                or not service_consistent):
             alerts.append({"kind": "delivery-correction", "id": item["id"]})
         state = item["state"]
         time = item["recorded"]

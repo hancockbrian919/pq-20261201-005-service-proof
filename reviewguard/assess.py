@@ -11,14 +11,28 @@ def normalized_comment(value):
     return " ".join(normalized.split())
 
 
+def find_line(desk, delivery_id, service):
+    return desk.row("SELECT * FROM deliveries WHERE id=? AND service=?", delivery_id, service)
+
+
+def get_line(desk, delivery_id, service):
+    return desk.find("SELECT * FROM deliveries WHERE id=? AND service=?",
+                     (delivery_id, service), "订单履约分项")
+
+
 def purchase(desk, review, rule):
     if review["delivery"] is None:
         return "missing"
-    item = desk.row("SELECT * FROM deliveries WHERE id=?", review["delivery"])
-    if item is None or item["state"] != "confirmed":
+    item = find_line(desk, review["delivery"], review["service"])
+    if item is None:
         return "unconfirmed"
-    if (item["shop"], item["customer"], item["service"]) != (review["shop"], review["customer"], review["service"]):
+    if (item["shop"], item["customer"]) != (review["shop"], review["customer"]):
         return "mismatch"
+    if review["observed"] < item["completed"]:
+        # 分项已登记但履约尚未完成：可留普通意见，待事实成立后重核才能按已核身份计分。
+        return "pending"
+    if item["state"] != "confirmed":
+        return "unconfirmed"
     if not 0 <= review["observed"] - item["completed"] < rule["purchase_window"]:
         return "outside-window"
     return "verified"
@@ -39,7 +53,8 @@ def evaluate(desk, review, rule, at):
     verified = purchase(desk, review, rule)
     related = _related(desk, review, rule, at)
     signals = []
-    if verified != "verified":
+    # pending 是已登记但未完成分项的普通意见：事实未成立，不按异常线索立案，待履约完成后重核即可。
+    if verified != "verified" and verified != "pending":
         signals.append(verified)
     if len(related) + 1 >= rule["cohort_minimum"]:
         signals.append("similar-evidence")

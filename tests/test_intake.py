@@ -70,7 +70,8 @@ class IntakeTests(unittest.TestCase):
         attached = w.do("review-feed", "receive-review", review)
         self.assertEqual(attached["weight"], 4)
         w.at += 1
-        update = {"id": "withdraw", "delivery": facts["id"], "state": "revoked", "reason": "独立履约更正"}
+        update = {"id": "withdraw", "delivery": facts["id"], "service": facts["service"],
+                  "state": "revoked", "reason": "独立履约更正"}
         w.do("order-feed", "correct-delivery", update)
         self.assertEqual(w.score()["weight"], 1)
         self.assertTrue(w.do("order-feed", "correct-delivery", update)["replayed"])
@@ -143,7 +144,9 @@ class IntakeTests(unittest.TestCase):
         manifest.update(sequence=2, previous=accepted["digest"], items=[w.delivery("next")], occasion=w.at)
         w.reject("state", "order-feed", "receive-source", seal(w.root, manifest))
         self.assertTrue(w.do("auditor", "verify-source", {"id": "fulfilled"})["valid"])
+        w.desk.db.execute("PRAGMA foreign_keys=OFF")
         w.desk.change("UPDATE deliveries SET service='historical-error' WHERE id='purchase-one'")
+        w.desk.db.execute("PRAGMA foreign_keys=ON")
         verification = w.do("auditor", "verify-source", {"id": "fulfilled"})
         self.assertFalse(verification["valid"])
         self.assertEqual(verification["errors"][0]["sequence"], 1)

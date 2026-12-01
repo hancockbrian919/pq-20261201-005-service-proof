@@ -53,24 +53,34 @@ def review_queue(desk, actor, at, body):
 
 
 def delivery_history(desk, actor, _at, body):
-    fields(body, ("delivery",), ("limit", "after"))
+    fields(body, ("delivery",), ("service", "limit", "after"))
     target = key(body["delivery"], "履约凭据")
-    row = desk.find("SELECT * FROM deliveries WHERE id=?", (target,), "消费履约凭据")
+    rows = desk.rows("SELECT * FROM deliveries WHERE id=? ORDER BY service", target)
+    require(rows, "missing", "未登记消费履约凭据")
+    if "service" in body:
+        service = key(body["service"], "服务代号")
+        row = next((item for item in rows if item["service"] == service), None)
+        require(row is not None, "missing", "未登记该订单服务分项")
+    else:
+        require(len(rows) == 1, "format", "该凭据含多个服务分项，须指定 service")
+        row = rows[0]
+        service = row["service"]
     actor.scope(row["shop"])
     limit = number(body.get("limit", 30), "页长", 1, 100)
     after = key(body["after"], "游标") if "after" in body else ""
     result = desk.rows("""
         SELECT id,state,actor,recorded,body FROM delivery_corrections
-        WHERE delivery=? AND id>? ORDER BY id LIMIT ?
-    """, target, after, limit+1)
+        WHERE delivery=? AND service=? AND id>? ORDER BY id LIMIT ?
+    """, target, service, after, limit+1)
     corrections = [
         {**{field: item[field] for field in ("id", "state", "actor", "recorded")},
          "reason": json.loads(item["body"])["reason"]}
         for item in result[:limit]
     ]
-    review = desk.scalar("SELECT id FROM reviews WHERE delivery=?", target)
-    return {"delivery": target, "shop": row["shop"], "state": row["state"], "review": review,
-            "corrections": corrections, "next": corrections[-1]["id"] if len(result)>limit else None}
+    review = desk.scalar("SELECT id FROM reviews WHERE delivery=? AND service=?", target, service)
+    return {"delivery": target, "service": service, "shop": row["shop"], "state": row["state"],
+            "review": review, "corrections": corrections,
+            "next": corrections[-1]["id"] if len(result)>limit else None}
 
 
 def proof_comparison(desk, actor, at, body):
@@ -124,8 +134,9 @@ def source_trace(desk, actor, _at, body):
     order = desk.row("""
         SELECT r.stream,r.seq,i.edition,i.received,i.digest,s.owner
         FROM source_deliveries r JOIN source_imports i ON i.stream=r.stream AND i.seq=r.seq
-        JOIN source_streams s ON s.id=r.stream WHERE r.delivery=?
-    """, target["delivery"]) if target["delivery"] else None
+        JOIN source_streams s ON s.id=r.stream
+        WHERE r.delivery=? AND r.service=?
+    """, target["delivery"], target["service"]) if target["delivery"] else None
     return {
         "review": target["id"], "review_digest": target["fingerprint"],
         "recorded": target["recorded"],
@@ -142,9 +153,10 @@ def purchase_changes(desk, actor, _at, body):
     limit = number(body.get("limit", 30), "页长", 1, 100)
     status = choice(body["state"], ("confirmed","revoked"), "更正状态") if "state" in body else None
     rows = desk.rows("""
-        SELECT c.id,c.state,c.delivery,c.recorded,r.id AS review,d.state AS current
-        FROM delivery_corrections c JOIN deliveries d ON d.id=c.delivery
-        LEFT JOIN reviews r ON r.delivery=d.id WHERE d.shop=? AND c.id>?
+        SELECT c.id,c.state,c.delivery,c.service,c.recorded,r.id AS review,d.state AS current
+        FROM delivery_corrections c JOIN deliveries d ON d.id=c.delivery AND d.service=c.service
+        LEFT JOIN reviews r ON r.delivery=d.id AND r.service=d.service
+        WHERE d.shop=? AND c.id>?
         AND (? IS NULL OR c.state=?) ORDER BY c.id LIMIT ?
     """, shop, start, status, status, limit+1)
     results = rows[:limit]

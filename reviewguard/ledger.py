@@ -10,6 +10,7 @@ from .contract import choice, encode, fields, fingerprint, key, require
 
 
 ROLES = ("admin", "seller", "intake", "investigator", "adjudicator", "auditor")
+SUPPORTED_VERSION = 2
 SCHEMA = """
 CREATE TABLE members (
     id TEXT PRIMARY KEY, organization TEXT NOT NULL, role TEXT NOT NULL,
@@ -20,21 +21,29 @@ CREATE TABLE shops (
 );
 CREATE TABLE policies (revision INTEGER PRIMARY KEY, body TEXT NOT NULL, installed INTEGER NOT NULL);
 CREATE TABLE deliveries (
-    id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), customer TEXT NOT NULL,
-    service TEXT NOT NULL, completed INTEGER NOT NULL, recorded INTEGER NOT NULL,
-    source TEXT NOT NULL REFERENCES members(id), state TEXT NOT NULL
+    id TEXT NOT NULL, service TEXT NOT NULL, shop TEXT NOT NULL REFERENCES shops(id),
+    customer TEXT NOT NULL, completed INTEGER NOT NULL, recorded INTEGER NOT NULL,
+    source TEXT NOT NULL REFERENCES members(id), state TEXT NOT NULL,
+    PRIMARY KEY(id,service)
 );
+CREATE INDEX deliveries_by_order ON deliveries(id,recorded);
 CREATE TABLE delivery_corrections (
-    id TEXT PRIMARY KEY, delivery TEXT NOT NULL REFERENCES deliveries(id),
+    id TEXT PRIMARY KEY, delivery TEXT NOT NULL, service TEXT NOT NULL,
     state TEXT NOT NULL, actor TEXT NOT NULL REFERENCES members(id), recorded INTEGER NOT NULL,
-    body TEXT NOT NULL
+    body TEXT NOT NULL, FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
 );
+CREATE INDEX delivery_corrections_by_line ON delivery_corrections(delivery,service,recorded,id);
 CREATE TABLE reviews (
-    id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), delivery TEXT UNIQUE REFERENCES deliveries(id),
-    customer TEXT NOT NULL, service TEXT NOT NULL, stars INTEGER NOT NULL,
+    id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id),
+    delivery TEXT, service TEXT NOT NULL,
+    customer TEXT NOT NULL, stars INTEGER NOT NULL,
     comment TEXT NOT NULL, observed INTEGER NOT NULL, recorded INTEGER NOT NULL,
-    origin TEXT NOT NULL REFERENCES members(id), fingerprint TEXT NOT NULL
+    origin TEXT NOT NULL REFERENCES members(id), fingerprint TEXT NOT NULL,
+    FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
 );
+-- 同一订单分项只允许一条已核贡献的约束在受理与计分层按购买状态执行；
+-- 未完成分项的普通意见与完成后的已核评价是两个独立通道，不共用唯一索引。
+CREATE INDEX reviews_delivery_line ON reviews(delivery,service) WHERE delivery IS NOT NULL;
 CREATE INDEX reviews_by_shop ON reviews(shop,observed,id);
 CREATE TABLE assessments (
     id INTEGER PRIMARY KEY, review TEXT NOT NULL REFERENCES reviews(id), policy INTEGER NOT NULL REFERENCES policies(revision),
@@ -44,7 +53,7 @@ CREATE INDEX assessments_by_review ON assessments(review,id);
 CREATE TABLE cases (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), opened INTEGER NOT NULL,
     opened_by TEXT NOT NULL REFERENCES members(id), purpose TEXT NOT NULL, status TEXT NOT NULL,
-    policy INTEGER NOT NULL REFERENCES policies(revision), closed INTEGER
+    policy INTEGER NOT NULL, closed INTEGER
 );
 CREATE TABLE case_reviews (
     case_id TEXT NOT NULL REFERENCES cases(id), review TEXT NOT NULL REFERENCES reviews(id),
@@ -108,8 +117,11 @@ CREATE TABLE source_reviews (
     PRIMARY KEY(stream,seq,review), FOREIGN KEY(stream,seq) REFERENCES source_imports(stream,seq)
 );
 CREATE TABLE source_deliveries (
-    stream TEXT NOT NULL, seq INTEGER NOT NULL, delivery TEXT UNIQUE NOT NULL REFERENCES deliveries(id),
-    PRIMARY KEY(stream,seq,delivery), FOREIGN KEY(stream,seq) REFERENCES source_imports(stream,seq)
+    stream TEXT NOT NULL, seq INTEGER NOT NULL,
+    delivery TEXT NOT NULL, service TEXT NOT NULL,
+    PRIMARY KEY(stream,seq,delivery,service),
+    FOREIGN KEY(stream,seq) REFERENCES source_imports(stream,seq),
+    FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
 );
 CREATE TABLE reweights (
     id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id), policy INTEGER NOT NULL REFERENCES policies(revision),
@@ -129,7 +141,66 @@ CREATE TABLE acknowledgments (
 CREATE TABLE journal (
     seq INTEGER PRIMARY KEY, prior TEXT NOT NULL, record TEXT NOT NULL, digest TEXT NOT NULL
 );
-PRAGMA user_version=1;
+PRAGMA user_version=2;
+"""
+
+# v1 -> v2 仅做结构搬移：不新增任何评价、核验或计分事实，已核资格完全沿用原凭据绑定。
+MIGRATE_1_TO_2 = """
+PRAGMA legacy_alter_table=ON;
+ALTER TABLE deliveries RENAME TO deliveries_v1;
+ALTER TABLE delivery_corrections RENAME TO delivery_corrections_v1;
+ALTER TABLE reviews RENAME TO reviews_v1;
+ALTER TABLE source_deliveries RENAME TO source_deliveries_v1;
+PRAGMA legacy_alter_table=OFF;
+-- 表改名后原显式索引会被 SQLite 重新挂到 *_v1 表上；先摘除，避免新表索引名冲突或随旧表一起丢失。
+DROP INDEX IF EXISTS reviews_by_shop;
+CREATE TABLE deliveries (
+    id TEXT NOT NULL, service TEXT NOT NULL, shop TEXT NOT NULL REFERENCES shops(id),
+    customer TEXT NOT NULL, completed INTEGER NOT NULL, recorded INTEGER NOT NULL,
+    source TEXT NOT NULL REFERENCES members(id), state TEXT NOT NULL,
+    PRIMARY KEY(id,service)
+);
+CREATE INDEX deliveries_by_order ON deliveries(id,recorded);
+INSERT INTO deliveries(id,service,shop,customer,completed,recorded,source,state)
+SELECT id,service,shop,customer,completed,recorded,source,state FROM deliveries_v1;
+CREATE TABLE delivery_corrections (
+    id TEXT PRIMARY KEY, delivery TEXT NOT NULL, service TEXT NOT NULL,
+    state TEXT NOT NULL, actor TEXT NOT NULL REFERENCES members(id), recorded INTEGER NOT NULL,
+    body TEXT NOT NULL, FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
+);
+CREATE INDEX delivery_corrections_by_line ON delivery_corrections(delivery,service,recorded,id);
+INSERT INTO delivery_corrections(id,delivery,service,state,actor,recorded,body)
+SELECT c.id,c.delivery,d.service,c.state,c.actor,c.recorded,c.body
+FROM delivery_corrections_v1 c JOIN deliveries_v1 d ON d.id=c.delivery;
+CREATE TABLE reviews (
+    id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id),
+    delivery TEXT, service TEXT NOT NULL,
+    customer TEXT NOT NULL, stars INTEGER NOT NULL,
+    comment TEXT NOT NULL, observed INTEGER NOT NULL, recorded INTEGER NOT NULL,
+    origin TEXT NOT NULL REFERENCES members(id), fingerprint TEXT NOT NULL,
+    FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
+);
+-- 同一订单分项只允许一条已核贡献的约束在受理与计分层按购买状态执行；
+-- 未完成分项的普通意见与完成后的已核评价是两个独立通道，不共用唯一索引。
+CREATE INDEX reviews_delivery_line ON reviews(delivery,service) WHERE delivery IS NOT NULL;
+CREATE INDEX reviews_by_shop ON reviews(shop,observed,id);
+INSERT INTO reviews(id,shop,delivery,service,customer,stars,comment,observed,recorded,origin,fingerprint)
+SELECT id,shop,delivery,service,customer,stars,comment,observed,recorded,origin,fingerprint FROM reviews_v1;
+CREATE TABLE source_deliveries (
+    stream TEXT NOT NULL, seq INTEGER NOT NULL,
+    delivery TEXT NOT NULL, service TEXT NOT NULL,
+    PRIMARY KEY(stream,seq,delivery,service),
+    FOREIGN KEY(stream,seq) REFERENCES source_imports(stream,seq),
+    FOREIGN KEY(delivery,service) REFERENCES deliveries(id,service)
+);
+INSERT INTO source_deliveries(stream,seq,delivery,service)
+SELECT n.stream,n.seq,n.delivery,d.service
+FROM source_deliveries_v1 n JOIN deliveries_v1 d ON d.id=n.delivery;
+DROP TABLE source_deliveries_v1;
+DROP TABLE reviews_v1;
+DROP TABLE delivery_corrections_v1;
+DROP TABLE deliveries_v1;
+PRAGMA user_version=2;
 """
 
 
@@ -176,10 +247,27 @@ class Desk:
         try:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
-            require(self.scalar("PRAGMA user_version") == 1, "storage", "审查库版本不受支持")
+            version = self.scalar("PRAGMA user_version")
+            require(1 <= version <= SUPPORTED_VERSION, "storage", "审查库版本不受支持")
+            if version < SUPPORTED_VERSION:
+                self._migrate(version)
         except BaseException:
             self.db.close()
             raise
+
+    def _migrate(self, version):
+        # 迁移只搬运既有事实，不重新核验、不补建任何已核资格。旧式改名（见迁移脚本内
+        # legacy_alter_table）保留其他表对外键目标“表名”的引用，重建同名新表后即可重新解析。
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            if version == 1:
+                self.db.executescript(MIGRATE_1_TO_2)
+            self.db.execute("PRAGMA foreign_key_check")
+        except BaseException:
+            raise
+        finally:
+            self.db.execute("PRAGMA legacy_alter_table=OFF")
+            self.db.execute("PRAGMA foreign_keys=ON")
 
     def __enter__(self):
         return self

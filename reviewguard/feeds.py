@@ -141,18 +141,29 @@ def seal(root, body):
 
 def _materialize(desk, actor, at, stream, data):
     items = data["items"]
-    ids = [key(item.get("id"), "来件事实") for item in items]
-    require(len(set(ids)) == len(ids), "duplicate", "批次中有重复事实")
+    if stream["kind"] == "review":
+        identities = [key(item.get("id"), "来件事实") for item in items]
+    else:
+        identities = [(key(item.get("id"), "来件事实"), key(item.get("service"), "服务代号")) for item in items]
+    require(len(set(identities)) == len(identities), "duplicate", "批次中有重复事实")
     kind = stream["kind"]
-    table, column, name = (
-        ("source_reviews", "review", "observed") if kind == "review"
-        else ("source_deliveries", "delivery", "completed")
+    table, name = (
+        ("source_reviews", "observed") if kind == "review"
+        else ("source_deliveries", "completed")
     )
     for item in items:
-        require(number(item.get(name), "事实时点") <= data["occasion"], "time", "批次不能覆盖其后发生的事实")
+        # 评价事实不能晚于来源批次时点；履约分项允许登记预约的未来完成时点。
+        if kind == "review":
+            require(number(item.get(name), "事实时点") <= data["occasion"], "time", "批次不能覆盖其后发生的事实")
+        else:
+            number(item.get(name), "事实时点")
         require(stream["shop"] is None or item.get("shop") == stream["shop"], "scope", "来件超出来源流商家范围")
-        require(not desk.scalar(f"SELECT 1 FROM {table} WHERE {column}=?", item["id"]),
-                "conflict", "此事实已在其他认证批次登记")
+        if kind == "review":
+            bound = not desk.scalar("SELECT 1 FROM reviews WHERE id=?", item["id"])
+        else:
+            bound = not desk.scalar("SELECT 1 FROM deliveries WHERE id=? AND service=?",
+                                    item["id"], item["service"])
+        require(bound, "conflict", "此事实已在其他认证批次登记")
     if kind == "review":
         tag = "auth-" + fingerprint({"stream": data["stream"], "seq": data["sequence"]})[:48]
         processed = intake.receive_batch(desk, actor, at, {"reviews": items, "id": tag})["items"]
@@ -194,7 +205,11 @@ def receive(desk, actor, at, body):
                 name, seq, edition, data["previous"], checksum, at, data["occasion"],
                 encode({"manifest": data, "auth": token}), encode(result))
     for item in processed:
-        desk.change(f"INSERT INTO {table} VALUES (?,?,?)", name, seq, item["id"])
+        if stream["kind"] == "review":
+            desk.change("INSERT INTO source_reviews VALUES (?,?,?)", name, seq, item["id"])
+        else:
+            desk.change("INSERT INTO source_deliveries VALUES (?,?,?,?)",
+                        name, seq, item["id"], item["service"])
     desk.event(actor, at, "receive-source", name, sequence=seq, digest=checksum, count=len(processed))
     return {**result, "replayed": False}
 
@@ -234,14 +249,15 @@ def _verify_import(desk, stream, item, prefix, expected_sequence):
     require(hmac.compare_digest(_key_hash(secret), version["key_digest"])
             and hmac.compare_digest(_stamp(secret, manifest), sha(envelope["auth"], "认证摘要")),
             "integrity", "历史来件不再匹配独立认证依据")
-    normalized = {value["id"]: value for value in manifest["items"]}
-    result = json.loads(item["result"])
-    require((result["stream"], result["sequence"], result["digest"]) ==
-            (stream["id"], item["seq"], item["digest"]), "integrity", "收据标注的范围不符")
-    expected = sorted(normalized)
-    require(len(expected) == len(manifest["items"]) and expected == sorted(value["id"] for value in result["items"]),
-            "integrity", "认证来件与实收事实不一致")
     if stream["kind"] == "review":
+        normalized = {value["id"]: value for value in manifest["items"]}
+        result = json.loads(item["result"])
+        require((result["stream"], result["sequence"], result["digest"]) ==
+                (stream["id"], item["seq"], item["digest"]), "integrity", "收据标注的范围不符")
+        expected = sorted(normalized)
+        require(len(expected) == len(manifest["items"])
+                and expected == sorted(value["id"] for value in result["items"]),
+                "integrity", "认证来件与实收事实不一致")
         actual = desk.rows("""
             SELECT q.* FROM source_reviews r JOIN reviews q ON q.id=r.review
             WHERE r.stream=? AND r.seq=? ORDER BY q.id
@@ -252,17 +268,27 @@ def _verify_import(desk, stream, item, prefix, expected_sequence):
                     and fingerprint(original) == row["fingerprint"]
                     and all(row[name] == value for name, value in original.items()),
                     "integrity", "实收评价的内容与源件不一致")
+        require(expected == [ref["id"] for ref in actual], "integrity", "认证事实缺少实际归属")
     else:
+        normalized = {(value["id"], value["service"]): value for value in manifest["items"]}
+        result = json.loads(item["result"])
+        require((result["stream"], result["sequence"], result["digest"]) ==
+                (stream["id"], item["seq"], item["digest"]), "integrity", "收据标注的范围不符")
+        expected = sorted(normalized)
+        require(len(expected) == len(manifest["items"])
+                and expected == sorted((value["id"], value["service"]) for value in result["items"]),
+                "integrity", "认证来件与实收事实不一致")
         actual = desk.rows("""
-            SELECT d.* FROM source_deliveries n JOIN deliveries d ON d.id=n.delivery
-            WHERE n.stream=? AND n.seq=? ORDER BY d.id
+            SELECT d.* FROM source_deliveries n JOIN deliveries d ON d.id=n.delivery AND d.service=n.service
+            WHERE n.stream=? AND n.seq=? ORDER BY d.id,d.service
         """, stream["id"], item["seq"])
         for row in actual:
-            original = normalized[row["id"]]
+            original = normalized[(row["id"], row["service"])]
             require(row["recorded"] == item["received"] and row["source"] == stream["owner"]
                     and all(row[name] == original[name] for name in ("shop","customer","service","completed")),
                     "integrity", "实收履约凭据的内容与源件不一致")
-    require(expected == [ref["id"] for ref in actual], "integrity", "认证事实缺少实际归属")
+        require(expected == sorted((ref["id"], ref["service"]) for ref in actual),
+                "integrity", "认证事实缺少实际归属")
 
 
 def verify(desk, actor, _at, body):

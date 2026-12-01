@@ -80,7 +80,8 @@ class CasesTests(unittest.TestCase):
         w.publish("prior")
         w.at += 10
         w.do("order-feed", "correct-delivery", {
-            "id": "corrected", "delivery": "purchase-one", "state": "revoked", "reason": "新履约记录",
+            "id": "corrected", "delivery": "purchase-one", "service": "visit",
+            "state": "revoked", "reason": "新履约记录",
         })
         self.assertEqual(w.do("auditor", "show-review", {"review": review["id"]})["weight"], 0)
         appeal = w.do("review-feed", "submit-appeal", {

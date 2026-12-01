@@ -123,7 +123,7 @@ def _validate_finding(item, case):
     number(fact["id"], "核验编号", 1)
     sha(fact["digest"], "核验摘要")
     number(fact["checked"], "核验时刻", upper=case["closed"])
-    choice(fact["purchase"], ("verified", "missing", "unconfirmed", "mismatch", "outside-window"), "核验结果")
+    choice(fact["purchase"], ("verified", "missing", "unconfirmed", "mismatch", "outside-window", "pending"), "核验结果")
     signals = array(fact["signals"], "检测线索", 0, 10)
     for signal in signals:
         key(signal, "检测线索")
